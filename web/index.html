@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bloodroid Studio</title>
+<link rel="stylesheet" href="/studio.css">
+<link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/mirror.css">
+<link rel="stylesheet" href="/profiler.css">
+<link rel="stylesheet" href="/debugger.css">
+<link rel="stylesheet" href="/wireless.css">
+<link rel="stylesheet" href="/terminal.css">
+<link rel="stylesheet" href="/vcs.css">
+<script type="module" src="/studio.js"></script>
+</head>
+<body class="starting">
+<section id="home" hidden>
+  <div class="home-inner">
+    <div class="intro">
+      <img src="/mark.svg" width="58" alt="">
+      <h1>Bloodroid <span>Studio</span></h1>
+      <p>Build Android apps with Java or Kotlin.<br>Design in XML and test on a device.</p>
+      <div class="launch">
+        <button class="primary" id="startNew"><i data-i="plus"></i>New project</button>
+        <button id="startOpen"><i data-i="folder"></i>Open project</button>
+      </div>
+    </div>
+    <div class="home-tools">
+      <h2>Development tools</h2>
+      <div id="homeList">Checking local tools…</div>
+      <button id="startSetup">Manage tools <i data-i="right"></i></button>
+    </div>
+  </div>
+</section>
+<dialog id="setup">
+  <div class="heading"><strong>Studio setup</strong><span class="spacer"></span>
+    <button id="reloadTools" title="Check installed tools"><i data-i="refresh"></i></button>
+    <button id="closeSetup" title="Close setup"><i data-i="x"></i></button>
+  </div>
+  <section id="components"></section>
+  <section id="review" hidden></section>
+  <section id="job" hidden>
+    <div class="actions"><strong id="jobTitle"></strong><span class="spacer"></span><button id="abort">Cancel download</button></div>
+    <progress id="jobProgress"></progress>
+    <pre id="jobLog"></pre>
+  </section>
+  <section id="setupError" role="alert" hidden></section>
+</dialog>
+
+<header>
+  <img width="30" height="32" src="/mark.svg" alt="">
+  <strong class="brand">Bloodroid <span>Studio</span></strong>
+  <button id="project" title="Open project menu"><span id="projectName">Project</span><i data-i="down"></i></button>
+  <section class="menu" id="menu" hidden>
+    <button id="newProject"><i data-i="plus"></i>New project</button>
+    <button id="openProject"><i data-i="folder"></i>Open project</button>
+    <button id="newFile"><i data-i="file"></i>New file</button>
+    <button id="saveAll"><i data-i="save"></i>Save all</button>
+    <button id="git"><i data-i="git"></i>Git changes</button>
+  </section>
+  <span class="spacer"></span>
+  <button id="openSetup" title="Studio setup"><i data-i="setup"></i></button>
+  <button id="save" title="Save file (Ctrl+S)"><i data-i="save"></i></button>
+  <button data-action="build" title="Build APK (Ctrl+B)"><i data-i="hammer"></i><span>Build</span></button>
+  <div class="divider"></div>
+  <label class="selector"><i data-i="phone"></i><select id="device" aria-label="Deployment device"><option value="">No devices</option></select></label>
+  <button data-action="run" class="primary" title="Run app (F5)"><i data-i="play"></i>Run</button>
+  <button data-action="apply" class="green" title="Apply changes (may reinstall and restart the app)" aria-label="Apply changes"><i data-i="bolt"></i></button>
+  <button id="applyOnSave" title="Apply on save (may reinstall and restart the app)" aria-label="Apply on save" aria-pressed="false"><i data-i="autoApply"></i></button>
+  <button data-action="debug" class="green" title="Debug app: run and stop at breakpoints"><i data-i="bug"></i></button>
+  <button data-action="stop" class="red" title="Stop app"><i data-i="stop"></i></button>
+</header>
+<main>
+  <nav>
+    <button data-side="Project" title="Project (Alt+1)"><i data-i="folder"></i></button>
+    <button data-side="Search" title="Search project (Ctrl+Shift+F)"><i data-i="search"></i></button>
+    <button data-side="Symbols" title="Go to symbol (Ctrl+T)"><i data-i="symbols"></i></button>
+    <span class="spacer"></span>
+    <button id="togglePreview" title="Toggle layout preview"><i data-i="preview"></i></button>
+    <button id="showDevices" title="Device manager"><i data-i="phone"></i></button>
+  </nav>
+  <aside id="side">
+    <div class="heading"><strong id="sideTitle">Project</strong><span class="spacer"></span>
+      <button id="addFile" title="New file"><i data-i="plus"></i></button>
+      <button id="refresh" title="Refresh files and resource index"><i data-i="refresh"></i></button>
+    </div>
+    <input id="query" placeholder="Search in project" aria-label="Search" hidden>
+    <div id="list"></div>
+  </aside>
+  <section id="work">
+    <div id="tabs"></div>
+    <div class="editor-strip">
+      <div id="crumbs"></div>
+      <button id="codeActions" title="Code actions">Code <i data-i="down"></i></button>
+    </div>
+    <div id="editor"></div>
+    <div id="empty" hidden>
+      <img src="/mark.svg" width="58" alt=""><h2>Bloodroid Studio</h2>
+      <button id="welcomeNew" class="primary">New Android project</button>
+      <button id="welcomeOpen">Open project</button>
+    </div>
+  </section>
+  <aside id="screen" hidden>
+    <div class="heading"><i data-i="phone"></i><strong class="truncate" id="source"></strong><span class="spacer"></span>
+      <button id="closeScreen" title="Close device screen"><i data-i="x"></i></button>
+    </div>
+    <div class="frame"><img id="capture" alt="Device screen" draggable="false" hidden></div>
+    <div class="actions">
+      <button data-input="back">Back</button><button data-input="home">Home</button>
+      <button data-input="wakeup">Wake</button>
+      <button data-input="capture" title="Refresh screen"><i data-i="refresh"></i></button>
+    </div>
+  </aside>
+  <aside id="design">
+    <div class="heading"><i data-i="preview"></i><strong id="designTitle">Layout preview</strong><span class="spacer"></span>
+      <button id="hidePreview" title="Hide preview"><i data-i="x"></i></button>
+    </div>
+    <select id="layout" aria-label="Preview layout"></select>
+    <div id="preview"></div>
+  </aside>
+</main>
+<section id="dock">
+  <div id="tools">
+    <button data-tool="Problems"><i data-i="error"></i>Problems<span id="count">0</span></button>
+    <button data-tool="Build"><i data-i="hammer"></i>Build</button>
+    <button data-tool="Logcat"><i data-i="log"></i>Logcat</button>
+    <button data-tool="Debug"><i data-i="bug"></i>Debug</button>
+    <button data-tool="Profiler"><i data-i="pulse"></i>Profiler</button>
+    <button data-tool="Devices"><i data-i="phone"></i>Devices</button>
+    <button data-tool="Terminal"><i data-i="terminal"></i>Terminal</button>
+    <span class="spacer"></span><button id="collapse" title="Toggle panel"><i data-i="up"></i></button>
+  </div>
+  <div id="output" hidden></div>
+</section>
+<footer><span class="indicator"></span><span id="status">Starting Blood engine…</span><span id="indexing" hidden></span><button id="model" hidden></button><span class="spacer"></span>
+  <button id="position" title="Go to line (Ctrl+G)">1 : 1</button><span>UTF-8</span><span id="language"></span>
+  <span class="engine"><i data-i="pulse"></i>Blood</span>
+</footer>
+<dialog id="dialog">
+  <form id="form"><div class="heading"><strong id="title"></strong><span class="spacer"></span><button id="cancel" type="button" title="Close"><i data-i="x"></i></button></div>
+    <div id="fields"></div><div id="error"></div><div class="actions"><button class="primary" id="submit">Continue</button></div>
+  </form>
+</dialog>
+<div id="toast" hidden></div>
+</body></html>

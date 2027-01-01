@@ -1,0 +1,1 @@
+Install bloodroid-studio - Desktop IDE for Android: sandboxed Electron interface over a native Blood backend to edit Java, Kotlin and XML, search unsaved changes, check diagnostics and preview layouts offline, even without the Android SDK.

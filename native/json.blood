@@ -1,0 +1,315 @@
+// UTF-8 request/response codec for one-shot Blood workers.
+// Values are borrowed slices of the request. Only escapes allocate new strings.
+pub fn slice(s: &str, start: usize, end: usize) -> &str {
+    sys.slice(s, start, end)
+}
+
+pub fn read() -> &str {
+    let input = sys.read_fd(0, 16777217);
+    if str_len(input) > 16777216 { return ""; }
+    input
+}
+
+pub fn cat(a: &str, b: &str, c: &str) -> &str {
+    str_concat(str_concat(a, b), c)
+}
+
+fn byte(s: &str, i: usize) -> i32 {
+    if i >= str_len(s) as usize { return -1; }
+    // The pinned seed allocates a fresh slice descriptor for every as_bytes().
+    // Read a single byte directly after checking the byte length above.
+    let p = @unsafe { (s as *const u8) as usize };
+    @unsafe { *((p + i) as *const u8) as i32 }
+}
+
+fn space(s: &str, start: usize) -> usize {
+    let mut i = start;
+    loop {
+        let c = byte(s, i);
+        if c != 32 && c != 10 && c != 13 && c != 9 { break; }
+        i += 1;
+    }
+    i
+}
+
+fn hex4(s: &str, start: usize) -> i32 {
+    let mut n = 0;
+    let mut i = start;
+    while i < start + 4 {
+        let c = byte(s, i);
+        n *= 16;
+        if c >= 48 && c <= 57 { n += c - 48; }
+        else if c >= 65 && c <= 70 { n += c - 55; }
+        else if c >= 97 && c <= 102 { n += c - 87; }
+        else { return -1; }
+        i += 1;
+    }
+    n
+}
+
+fn codepoint(s: &str, i: usize) -> i32 {
+    let high = hex4(s, i);
+    if high < 55296 || high > 57343 { return high; }
+    if high >= 56320 || byte(s, i + 4) != 92 || byte(s, i + 5) != 117 { return -1; }
+    let low = hex4(s, i + 6);
+    if low < 56320 || low > 57343 { return -1; }
+    65536 + (high - 55296) * 1024 + low - 56320
+}
+
+fn escape(c: i32) -> i32 {
+    if c == 34 || c == 47 || c == 92 { return c; }
+    if c == 110 { return 10; }
+    if c == 114 { return 13; }
+    if c == 116 { return 9; }
+    if c == 98 { return 8; }
+    if c == 102 { return 12; }
+    -1
+}
+
+fn string_end(s: &str, start: usize) -> usize {
+    if byte(s, start) != 34 { return 0; }
+    let mut i = start + 1;
+    while i < str_len(s) as usize {
+        let c = byte(s, i);
+        if c == 34 { return i + 1; }
+        if c < 32 { return 0; }
+        if c == 92 {
+            i += 1;
+            if byte(s, i) == 117 {
+                let cp = codepoint(s, i + 1);
+                // Embedded NULs cannot be passed to POSIX file/process APIs.
+                if cp <= 0 { return 0; }
+                i += 4;
+                if cp > 65535 { i += 6; }
+            } else if escape(byte(s, i)) < 0 { return 0; }
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn quote(s: &str) -> &str {
+    let mut out = String.new();
+    out.push(34 as char);
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    let hex = "0123456789abcdef".as_bytes();
+    while i < str_len(s) as usize {
+        let c = byte(s, i);
+        if c == 34 || c == 92 || c < 32 {
+            out.push_str(slice(s, start, i));
+            out.push(92 as char);
+            if c < 32 {
+                out.push_str("u00");
+                out.push(hex[(c / 16) as usize] as char);
+                out.push(hex[(c % 16) as usize] as char);
+            } else { out.push(c as char); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(slice(s, start, i));
+    out.push(34 as char);
+    out.as_str()
+}
+
+pub fn unquote(s: &str) -> &str {
+    if byte(s, 0) != 34 { return s; }
+    let mut out = String.new();
+    let mut i: usize = 1;
+    let mut start = i;
+    while i < str_len(s) as usize {
+        let c = byte(s, i);
+        if c == 34 {
+            if start == 1 { return slice(s, 1, i); }
+            out.push_str(slice(s, start, i));
+            return out.as_str();
+        }
+        if c == 92 {
+            out.push_str(slice(s, start, i));
+            i += 1;
+            let mut cp = escape(byte(s, i));
+            if byte(s, i) == 117 {
+                cp = codepoint(s, i + 1);
+                i += 4;
+                if cp > 65535 { i += 6; }
+            }
+            if cp <= 0 { return ""; }
+            out.push(cp as char);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    ""
+}
+
+pub fn error(s: &str) -> &str {
+    cat("{\"error\":", quote(s), "}")
+}
+
+fn digits(s: &str, start: usize) -> usize {
+    let mut i = start;
+    while byte(s, i) >= 48 && byte(s, i) <= 57 { i += 1; }
+    i
+}
+
+fn scalar(s: &str, start: usize) -> usize {
+    let mut i = start;
+    if str_eq(slice(s, i, i + 4), "true") || str_eq(slice(s, i, i + 4), "null") { return i + 4; }
+    if str_eq(slice(s, i, i + 5), "false") { return i + 5; }
+    if byte(s, i) == 45 { i += 1; }
+    let end = digits(s, i);
+    if end == i || (end > i + 1 && byte(s, i) == 48) { return 0; }
+    i = end;
+    if byte(s, i) == 46 {
+        let dec = digits(s, i + 1);
+        if dec == i + 1 { return 0; }
+        i = dec;
+    }
+    if byte(s, i) == 101 || byte(s, i) == 69 {
+        i += 1;
+        if byte(s, i) == 43 || byte(s, i) == 45 { i += 1; }
+        let exp = digits(s, i);
+        if exp == i { return 0; }
+        i = exp;
+    }
+    i
+}
+
+fn value_end(s: &str, start: usize, depth: i32) -> usize {
+    if depth > 64 { return 0; }
+    let c = byte(s, start);
+    if c == 34 { return string_end(s, start); }
+    if c != 123 && c != 91 { return scalar(s, start); }
+    let mut i = space(s, start + 1);
+    if byte(s, i) == c + 2 { return i + 1; }
+    loop {
+        if c == 123 {
+            let next = string_end(s, i);
+            if next == 0 { return 0; }
+            i = space(s, next);
+            if byte(s, i) != 58 { return 0; }
+            i = space(s, i + 1);
+        }
+        let end = value_end(s, i, depth + 1);
+        if end == 0 { return 0; }
+        i = space(s, end);
+        if byte(s, i) == c + 2 { return i + 1; }
+        if byte(s, i) != 44 { return 0; }
+        i = space(s, i + 1);
+    }
+    0
+}
+
+pub fn valid(s: &str) -> bool {
+    let end = value_end(s, space(s, 0), 0);
+    end > 0 && space(s, end) == str_len(s) as usize
+}
+
+pub fn field(obj: &str, key: &str) -> &str {
+    let start = space(obj, 0);
+    if byte(obj, start) != 123 { return ""; }
+    let mut i = space(obj, start + 1);
+    while byte(obj, i) == 34 {
+        let end = string_end(obj, i);
+        if end == 0 { return ""; }
+        let name = unquote(slice(obj, i, end));
+        i = space(obj, end);
+        if byte(obj, i) != 58 { return ""; }
+        i = space(obj, i + 1);
+        let stop = value_end(obj, i, 0);
+        if stop == 0 { return ""; }
+        if str_eq(name, key) { return slice(obj, i, stop); }
+        i = space(obj, stop);
+        if byte(obj, i) != 44 { return ""; }
+        i = space(obj, i + 1);
+    }
+    ""
+}
+
+pub fn get(obj: &str, key: &str) -> &str {
+    let v = field(obj, key);
+    if str_eq(v, "null") { return ""; }
+    unquote(v)
+}
+
+pub fn boolval(obj: &str, key: &str) -> bool {
+    str_eq(field(obj, key), "true")
+}
+
+pub fn at(array: &str, index: usize) -> &str {
+    let start = space(array, 0);
+    if byte(array, start) != 91 { return ""; }
+    let mut i = space(array, start + 1);
+    let mut n: usize = 0;
+    while n <= index {
+        let stop = value_end(array, i, 0);
+        if stop == 0 { return ""; }
+        if n == index { return slice(array, i, stop); }
+        i = space(array, stop);
+        if byte(array, i) != 44 { return ""; }
+        i = space(array, i + 1);
+        n += 1;
+    }
+    ""
+}
+
+fn bounded_keys(obj: &str, limit: usize) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec.new();
+    let start = space(obj, 0);
+    if byte(obj, start) != 123 { return names; }
+    let mut i = space(obj, start + 1);
+    while byte(obj, i) == 34 {
+        let end = string_end(obj, i);
+        if end == 0 { return names; }
+        names.push(unquote(slice(obj, i, end)));
+        if names.len() > limit { return names; }
+        i = space(obj, end);
+        if byte(obj, i) != 58 { return names; }
+        let stop = value_end(obj, space(obj, i + 1), 0);
+        if stop == 0 { return names; }
+        i = space(obj, stop);
+        if byte(obj, i) != 44 { return names; }
+        i = space(obj, i + 1);
+    }
+    names
+}
+
+pub fn is_object(s: &str) -> bool { byte(s, space(s, 0)) == 123 }
+
+pub fn keys(obj: &str) -> Vec<&str> { bounded_keys(obj, str_len(obj) as usize) }
+
+// Renderer messages have a small, flat envelope. Check escaped keys after
+// decoding so all workers agree on the meaning of identity and consent fields.
+pub fn request(obj: &str) -> bool {
+    if !is_object(obj) || !valid(obj) { return false; }
+    let names = bounded_keys(obj, 32);
+    if names.len() > 32 { return false; }
+    let mut i: usize = 0;
+    while i < names.len() {
+        let mut j: usize = 0;
+        while j < i {
+            if str_eq(names[i], names[j]) { return false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Linear walk over a validated array: first, then stop and after per element.
+pub fn first(array: &str) -> usize {
+    let start = space(array, 0);
+    if byte(array, start) != 91 { return 0; }
+    let i = space(array, start + 1);
+    if byte(array, i) == 93 { return 0; }
+    i
+}
+
+pub fn stop(s: &str, start: usize) -> usize { value_end(s, start, 0) }
+
+pub fn after(s: &str, end: usize) -> usize {
+    let i = space(s, end);
+    if end == 0 || byte(s, i) != 44 { return 0; }
+    space(s, i + 1)
+}

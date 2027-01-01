@@ -1,0 +1,5 @@
+build/
+.tools/
+projects/
+node_modules/
+dist/

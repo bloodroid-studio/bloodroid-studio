@@ -1,0 +1,535 @@
+// Shared POSIX support for one-shot native workers (Linux and Darwin).
+bridge "C" System {
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn fork() -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, value: i32) -> i32;
+    fn poll(fds: *mut i32, n: i32, ms: i32) -> i32;
+    fn setsid() -> i32;
+    fn chdir(path: *const u8) -> i32;
+    fn dup2(fd: i32, dst: i32) -> i32;
+    fn execv(path: *const u8, args: *mut u8) -> i32;
+    fn _exit(code: i32);
+    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn usleep(micros: i32) -> i32;
+    fn tmpfile() -> *mut u8;
+    fn fileno(file: *mut u8) -> i32;
+    fn fclose(file: *mut u8) -> i32;
+    fn getdtablesize() -> i32;
+    fn syscall(number: i64, a: i64, b: i64, c: i64) -> i64;
+    fn clock_gettime(clock: i32, data: *mut i64) -> i32;
+    fn uname(buf: *mut u8) -> i32;
+    fn open(path: *const u8, flags: i32, mode: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn read(fd: i32, dst: *mut u8, n: i64) -> i64;
+    fn write(fd: i32, src: *const u8, n: i64) -> i64;
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+    fn access(path: *const u8, mode: i32) -> i32;
+    fn lstat(path: *const u8, dst: *mut u8) -> i32;
+    fn stat(path: *const u8, dst: *mut u8) -> i32;
+    fn mkdir(path: *const u8, mode: i32) -> i32;
+    fn unlink(path: *const u8) -> i32;
+    fn rename(a: *const u8, b: *const u8) -> i32;
+    fn mkstemp(pattern: *mut u8) -> i32;
+    fn fdopendir(fd: i32) -> *mut u8;
+    fn readdir(dir: *mut u8) -> *mut u8;
+    fn closedir(dir: *mut u8) -> i32;
+    fn strndup(s: *const u8, n: i64) -> *mut u8;
+    fn strlen(s: *const u8) -> i64;
+    fn getenv(key: *const u8) -> *mut u8;
+    fn setenv(key: *const u8, value: *const u8, replace: i32) -> i32;
+    fn getcwd(p: *mut u8, size: i64) -> *mut u8;
+    fn realpath(path: *const u8, dst: *mut u8) -> *mut u8;
+    fn calloc(n: i64,size: i64) -> *mut u8;
+}
+
+pub struct Output {
+    pub code: i32,
+    pub out: &str,
+    pub err: &str,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+fn nil() -> *mut u8 { @unsafe { 0 as *mut u8 } }
+pub fn c(s: &str) -> *const u8 {
+    System.strndup(@unsafe { s as *const u8 }, str_len(s)) as *const u8
+}
+
+// Blood represents &str as a pointer followed by a 64-bit byte count.
+// These buffers live for the lifetime of the request.
+fn view(p: *mut u8, n: i64) -> &str {
+    if n <= 0 { return ""; }
+    let pair = [@unsafe { (p as usize) as i64 }, n];
+    @unsafe { *(&pair as *const &str) }
+}
+
+fn string(p: *mut u8) -> &str {
+    if @unsafe { p as usize } == 0 { return ""; }
+    let n = System.strlen(p as *const u8);
+    view(System.strndup(p as *const u8, n), n)
+}
+
+pub fn env(name: &str) -> &str { string(System.getenv(c(name))) }
+pub fn setenv(name: &str, value: &str) -> bool {
+    System.setenv(c(name), c(value), 1) == 0
+}
+pub fn cwd() -> &str { string(System.getcwd(nil(),0)) }
+pub fn real(path: &str) -> &str { string(System.realpath(c(path), nil())) }
+
+// Darwin x86_64 exports the original 32-bit-inode ABI for the unadorned
+// readdir/stat symbols. Darwin arm64 exposes only the modern ABI.
+pub fn platform() -> i32 {
+    let mut buf = [0u8; 1280];
+    if System.uname(&mut buf as *mut u8) != 0 || buf[0] != 68 { return 0; }
+    if buf[1024] == 120 { return 1; }
+    2
+}
+pub fn mac() -> bool { platform() != 0 }
+
+fn add(p: *mut u8, offset: usize) -> *mut u8 {
+    @unsafe { ((p as usize) + offset) as *mut u8 }
+}
+pub fn slice(s: &str, start: usize, end: usize) -> &str {
+    if start >= end || end > str_len(s) as usize { return ""; }
+    view(add(@unsafe { ((s as *const u8) as usize) as *mut u8 }, start), (end - start) as i64)
+}
+fn valid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn join(a: &str, b: &str) -> &str {
+    if str_len(a) == 0 || b.starts_with("/") { return b; }
+    if str_len(b) == 0 { return a; }
+    if a.ends_with("/") { return str_concat(a, b); }
+    str_concat(str_concat(a, "/"), b)
+}
+pub fn parent(path: &str) -> &str {
+    let b = path.as_bytes();
+    let mut n = b.len();
+    while n > 1 && b[n-1] == 47 { n -= 1; }
+    while n > 0 && b[n-1] != 47 { n -= 1; }
+    if n == 0 { return "."; }
+    if n == 1 { return "/"; }
+    slice(path, 0, n-1)
+}
+fn kind(path: &str, follow: bool) -> i32 {
+    if !valid(path) { return 0; }
+    let mut info = [0u16; 128];
+    let p = &mut info as *mut u8;
+    let rc = if follow { System.stat(c(path), p) } else { System.lstat(c(path), p) };
+    if rc != 0 { return 0; }
+    let os = platform();
+    if os == 0 { return (info[12] as i32) & 0xf000; }
+    if os == 1 { return (info[4] as i32) & 0xf000; }
+    (info[2] as i32) & 0xf000
+}
+pub fn exists(path: &str) -> bool { valid(path) && System.access(c(path),0) == 0 }
+pub fn is_link(path: &str) -> bool { kind(path, false) == 0xa000 }
+pub fn is_dir(path: &str) -> bool { kind(path, true) == 0x4000 }
+pub fn is_file(path: &str) -> bool { kind(path, true) == 0x8000 }
+pub fn mkdirs(path: &str) -> bool {
+    if !valid(path) || str_len(path) == 0 { return false; }
+    if is_dir(path) { return true; }
+    let dir = parent(path);
+    if str_eq(dir, path) || !mkdirs(dir) { return false; }
+    System.mkdir(c(path),448) == 0 || is_dir(path)
+}
+pub fn remove(path: &str) -> bool { valid(path) && System.unlink(c(path)) == 0 }
+pub fn rename(a: &str,b: &str) -> bool {
+    valid(a) && valid(b) && System.rename(c(a), c(b)) == 0
+}
+pub fn which(name: &str) -> &str {
+    if name.contains("/") {
+        if is_file(name) && System.access(c(name),1) == 0 { return name; }
+        return "";
+    }
+    let path = env("PATH");
+    let b = path.as_bytes();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == 58 {
+            let dir = slice(path,start,i);
+            if dir.starts_with("/") {
+                let p = join(dir,name);
+                if is_file(p) && System.access(c(p),1) == 0 { return p; }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    ""
+}
+pub fn list_fd(fd: i32) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec.new();
+    if fd < 0 { return names; }
+    let dir = System.fdopendir(fd);
+    if @unsafe { dir as usize } == 0 { System.close(fd); return names; }
+    let os = platform();
+    let offset: usize = if os == 0 { 19 } else if os == 1 { 8 } else { 21 };
+    loop {
+        let entry = System.readdir(dir);
+        if @unsafe { entry as usize } == 0 { break; }
+        let name = string(add(entry,offset));
+        if !str_eq(name,".") && !str_eq(name,"..") { names.push(name); }
+    }
+    System.closedir(dir);
+    names
+}
+pub fn list(path: &str) -> Vec<&str> {
+    if !is_dir(path) { return Vec.new(); }
+    list_fd(System.open(c(path), 0, 0))
+}
+
+pub fn write_fd(fd: i32, data: &str) -> bool {
+    let p = @unsafe { ((data as *const u8) as usize) as *mut u8 };
+    let mut pos: i64 = 0;
+    while pos < str_len(data) {
+        let n = System.write(fd, add(p,pos as usize) as *const u8, str_len(data)-pos);
+        if n <= 0 { return false; }
+        pos += n;
+    }
+    true
+}
+fn output_flags() -> i32 {
+    // O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW
+    if mac() { return 0x701; }
+    131649
+}
+pub fn write(path: &str, data: &str) -> bool {
+    if !valid(path) { return false; }
+    let fd = System.open(c(path), output_flags(),384);
+    if fd < 0 { return false; }
+    let ok = write_fd(fd,data);
+    System.close(fd) == 0 && ok
+}
+pub fn atomic(path: &str, data: &str) -> bool {
+    if !valid(path) { return false; }
+    let tmp = @unsafe { (c(str_concat(path,".XXXXXX")) as usize) as *mut u8 };
+    let fd = System.mkstemp(tmp);
+    if fd < 0 { return false; }
+    let name = string(tmp);
+    let ok = write_fd(fd,data);
+    if System.close(fd) == 0 && ok && rename(name,path) { return true; }
+    remove(name);
+    false
+}
+pub fn read_fd(fd: i32, limit: i32) -> &str {
+    if fd < 0 || limit <= 0 { return ""; }
+    let buf = System.calloc((limit as i64)+1,1);
+    if @unsafe { buf as usize } == 0 { return ""; }
+    let mut pos: i64 = 0;
+    while pos < limit as i64 {
+        let n = System.read(fd, add(buf,pos as usize), (limit as i64)-pos);
+        if n <= 0 { break; }
+        pos += n;
+    }
+    view(buf,pos)
+}
+fn file_data(path: &str, limit: i32, last: bool) -> &str {
+    if !is_file(path) || limit <= 0 { return ""; }
+    let fd = System.open(c(path), 0, 0);
+    if fd < 0 { return ""; }
+    let size = System.lseek(fd,0,2);
+    let cap = if size >= 0 && size < limit as i64 { size as i32 } else { limit };
+    let start = if last && size > limit as i64 { size - (limit as i64) } else { 0 };
+    System.lseek(fd,start,0);
+    let data = read_fd(fd,cap);
+    System.close(fd);
+    data
+}
+pub fn read(path: &str, limit: i32) -> &str { file_data(path,limit,false) }
+pub fn tail(path: &str, limit: i32) -> &str { file_data(path,limit,true) }
+
+pub fn is_socket(path: &str) -> bool { kind(path, false) == 0xc000 }
+pub fn create(path: &str, data: &str) -> bool {
+    if !valid(path) { return false; }
+    let flags = if mac() { 2561 } else { 193 };
+    let fd = System.open(c(path),flags,384);
+    if fd < 0 { return false; }
+    let ok = write_fd(fd,data);
+    if System.close(fd) == 0 && ok { return true; }
+    remove(path);
+    false
+}
+
+pub fn now_ms() -> i64 {
+    let mut time = [0i64; 2];
+    let id = if mac() { 6 } else { 1 };
+    System.clock_gettime(id, &mut time as *mut i64);
+    time[0] * 1000 + time[1] / 1000000
+}
+
+fn close_inherited() {
+    // Linux close_range(3, UINT_MAX, 0). Darwin has a smaller descriptor table.
+    if !mac() && System.syscall(436,3,4294967295,0) == 0 { return; }
+    let count = System.getdtablesize();
+    let mut fd = 3;
+    while fd < count { System.close(fd); fd += 1; }
+}
+
+fn launch_fds(args: &Vec<&str>, dir: &str, input: i32, stdout: i32, stderr: i32, detached: bool) -> i32 {
+    if args.len() == 0 || !valid(dir) || input < 0 || stdout < 0 || stderr < 0 { return -1; }
+    let program = if args[0].contains("/") { args[0] } else { which(args[0]) };
+    if str_len(program) == 0 { return -1; }
+    let argv = System.calloc((args.len() as i64)+1,8);
+    if @unsafe { argv as usize } == 0 { return -1; }
+    let mut i: usize = 0;
+    while i < args.len() {
+        if !valid(args[i]) { return -1; }
+        let arg = c(args[i]);
+        @unsafe { ptr_write_i64((argv as usize) as u64 + (i as u64)*8, (arg as usize) as i64); }
+        i += 1;
+    }
+    let cmd = c(program);
+    let work = c(dir);
+    let pid = System.fork();
+    if pid != 0 { return pid; }
+    if (detached && System.setsid() < 0) || (str_len(dir) > 0 && System.chdir(work) != 0) ||
+       System.dup2(input,0) < 0 || System.dup2(stdout,1) < 0 || System.dup2(stderr,2) < 0 {
+        System._exit(126);
+    }
+    close_inherited();
+    System.execv(cmd,argv);
+    System._exit(127);
+    -1
+}
+
+// The streaming worker takes over stdin/stdout and the router process group.
+// Return only on failure. Do not pass any project lock descriptors to it.
+pub fn replace_worker(path: &str, op: &str, arg: &str) {
+    if !path.starts_with("/") || !valid(path) || !valid(op) || !valid(arg) { return; }
+    let cmd = c(path);
+    let mut argv = [@unsafe { cmd as usize }, @unsafe { c(op) as usize }, @unsafe { c(arg) as usize }, 0usize];
+    close_inherited();
+    System.execv(cmd, &mut argv as *mut u8);
+}
+
+pub fn start(args: &Vec<&str>, dir: &str, log: &str) -> i32 {
+    if !valid(log) { return -1; }
+    let fd = System.open(c(log),output_flags(),384);
+    if fd < 0 { return -1; }
+    let input = System.open(c("/dev/null"),0,0);
+    let pid = launch_fds(args,dir,input,fd,fd,true);
+    System.close(input);
+    System.close(fd);
+    pid
+}
+// A child that logs to a file and stays in this process group under a
+// session, so stopping the worker stops it too.
+pub fn child(args: &Vec<&str>, dir: &str, log: &str) -> i32 {
+    if !valid(log) { return -1; }
+    let fd = System.open(c(log),output_flags(),384);
+    if fd < 0 { return -1; }
+    let input = System.open(c("/dev/null"),0,0);
+    let pid = launch_fds(args,dir,input,fd,fd,str_len(env("BS_SESSION")) == 0);
+    System.close(input);
+    System.close(fd);
+    pid
+}
+pub fn alive(pid: i32) -> bool {
+    if pid < 2 { return false; }
+    let mut status = 0;
+    if System.waitpid(pid,&mut status as *mut i32,1) == pid { return false; }
+    System.kill(pid,0) == 0
+}
+pub fn stop(pid: i32) -> bool {
+    if pid < 2 { return false; }
+    if !alive(pid) { return true; }
+    // A cancel can arrive between fork and setsid. Wait for the new group,
+    // never fall back to signalling a PID that may have been recycled.
+    let mut sent = false;
+    for i in 0..20 {
+        if System.kill(-pid,15) == 0 { sent = true; break; }
+        if !alive(pid) { return true; }
+        System.usleep(5000);
+    }
+    if !sent { return false; }
+    for i in 0..50 {
+        System.usleep(20000);
+        if !alive(pid) && System.kill(-pid,0) != 0 { return true; }
+    }
+    let killed = System.kill(-pid,9) == 0;
+    !alive(pid) || killed
+}
+
+fn failure(message: &str) -> Output {
+    Output { code:127, out:"", err:message, timed_out:false, truncated:false }
+}
+fn channel() -> [i32; 2] {
+    let mut fds = [-1i32; 2];
+    let flags = if mac() { 4 } else { 2048 };
+    if System.pipe(&mut fds as *mut i32) == 0 {
+        if System.fcntl(fds[0],4,flags) == 0 { return fds; }
+        System.close(fds[0]);
+        System.close(fds[1]);
+    }
+    [-1i32; 2]
+}
+
+// Tail capture reuses a ring. Prefix capture drains surplus into scratch.
+fn drain(fd: i32, buf: *mut u8, total: i64, cap: i64, last: bool, scratch: *mut u8) -> i64 {
+    if !last && total >= cap { return System.read(fd,scratch,8192); }
+    let pos = total % cap;
+    System.read(fd,add(buf,pos as usize),cap-pos)
+}
+
+fn captured(buf: *mut u8, total: i64, cap: i64, last: bool) -> &str {
+    if total <= cap { return view(buf,total); }
+    if !last { return view(buf,cap); }
+    let pos = total % cap;
+    str_concat(view(add(buf,pos as usize),cap-pos),view(buf,pos))
+}
+
+// Drain both pipes concurrently so a verbose child cannot block waiting
+// on a full stream or allocate an unbounded response.
+fn capture(pid: i32, outfd: i32, errfd: i32, timeout: i32, limit: i32, last: bool) -> Output {
+    let end = now_ms() + timeout as i64;
+    let cap = limit as i64;
+    let out = System.calloc(cap,1);
+    let err = System.calloc(cap,1);
+    if @unsafe { out as usize } == 0 || @unsafe { err as usize } == 0 {
+        System.kill(-pid,9);
+        System.kill(pid,9);
+        let mut status = 0;
+        System.waitpid(pid,&mut status as *mut i32,0);
+        return failure("Cannot allocate process output buffers");
+    }
+    let mut discard = [0u8; 8192];
+    let scratch = &mut discard as *mut u8;
+    let mut a: i64 = 0;
+    let mut b: i64 = 0;
+    let mut done = false;
+    let mut drain_until: i64 = 0;
+    let mut status: i32 = 0;
+    let mut expired = false;
+    let mut fds = [outfd, 1, errfd, 1];
+    loop {
+        if !done {
+            let res = System.waitpid(pid,&mut status as *mut i32,1);
+            done = res == pid;
+            if !done && now_ms() >= end {
+                expired = true;
+                System.kill(-pid,9);
+                System.kill(pid,9);
+                System.waitpid(pid,&mut status as *mut i32,0);
+                done = true;
+            }
+            // A forked descendant can keep writing after the direct child exits.
+            if done { drain_until = now_ms() + 100; }
+        } else if now_ms() >= drain_until {
+            break;
+        }
+        let na = drain(outfd,out,a,cap,last,scratch);
+        let nb = drain(errfd,err,b,cap,last,scratch);
+        if na > 0 { a += na; }
+        if nb > 0 { b += nb; }
+        if na <= 0 && nb <= 0 {
+            if done { break; }
+            if na == 0 { fds[0] = -1; }
+            if nb == 0 { fds[2] = -1; }
+            if na == 0 && nb == 0 { System.usleep(250); }
+            else { System.poll(&mut fds as *mut i32,2,4); }
+        }
+    }
+    let mut code = (status / 256) & 255;
+    if (status & 127) != 0 { code = 128 + (status & 127); }
+    if expired { code = 124; }
+    Output { code:code, out:captured(out,a,cap,last), err:captured(err,b,cap,last),
+        timed_out:expired, truncated:a > cap || b > cap }
+}
+
+fn execute(args: &Vec<&str>, dir: &str, input: &str, timeout_ms: i32, limit: i32, detached: bool, last: bool) -> Output {
+    if timeout_ms <= 0 || limit <= 0 { return failure("Invalid process limits"); }
+    // A complete small request fits in POSIX's minimum pipe capacity. Keep
+    // short-lived secrets (wireless request and pairing code) off disk on both
+    // hops. Never fall back to tmpfile if creating or filling the pipe fails.
+    let mut tmp = nil();
+    let mut fd: i32 = -1;
+    if str_len(input) == 0 {
+        fd = System.open(c("/dev/null"),0,0);
+    } else if str_len(input) <= 512 {
+        let mut fds = [-1i32; 2];
+        if System.pipe(&mut fds as *mut i32) != 0 { return failure("Cannot create process pipe"); }
+        let written = write_fd(fds[1],input);
+        System.close(fds[1]);
+        fd = fds[0];
+        if !written {
+            System.close(fd);
+            return failure("Cannot fill process pipe");
+        }
+    } else {
+        // Larger JSON messages can deadlock if written before the child starts.
+        tmp = System.tmpfile();
+        if @unsafe { tmp as usize } == 0 { return failure("Cannot create process input"); }
+        fd = System.fileno(tmp);
+        if !write_fd(fd,input) || System.lseek(fd,0,0) != 0 {
+            System.fclose(tmp);
+            return failure("Cannot prepare process input");
+        }
+    }
+    let a = channel();
+    let b = channel();
+    let pid = launch_fds(args,dir,fd,a[1],b[1],detached);
+    System.close(a[1]);
+    System.close(b[1]);
+    if @unsafe { tmp as usize } == 0 { System.close(fd); } else { System.fclose(tmp); }
+    let result = if pid > 0 { capture(pid,a[0],b[0],timeout_ms,limit,last) }
+        else { failure("Cannot launch process") };
+    System.close(a[0]);
+    System.close(b[0]);
+    result
+}
+
+pub fn run(args: &Vec<&str>, dir: &str, input: &str, timeout_ms: i32, limit: i32) -> Output {
+    // Keep the entire synchronous worker tree in Electron's process group.
+    execute(args,dir,input,timeout_ms,limit,str_len(env("BS_SESSION")) == 0,false)
+}
+
+pub fn run_tail(args: &Vec<&str>, dir: &str, input: &str, timeout_ms: i32, limit: i32) -> Output {
+    execute(args,dir,input,timeout_ms,limit,str_len(env("BS_SESSION")) == 0,true)
+}
+
+// Use in detached workers whose cancellation must reach all descendants.
+pub fn run_group(args: &Vec<&str>, dir: &str, input: &str, timeout_ms: i32, limit: i32) -> Output {
+    execute(args,dir,input,timeout_ms,limit,false,false)
+}
+
+pub fn close(fd: i32) -> i32 { System.close(fd) }
+pub fn seek(fd: i32, offset: i64, whence: i32) -> i64 { System.lseek(fd,offset,whence) }
+pub fn mkstemp(pattern: *mut u8) -> i32 { System.mkstemp(pattern) }
+
+pub fn lock(path: &str, exclusive: bool, wait: bool) -> i32 {
+    if !valid(path) { return -1; }
+    // O_RDWR | O_CREAT | O_NOFOLLOW
+    let flags = if mac() { 0x302 } else { 131138 };
+    let fd = System.open(c(path),flags,384);
+    if fd < 0 { return -1; }
+    let mut mode = if exclusive { 2 } else { 1 };
+    if !wait { mode += 4; }
+    if System.flock(fd,mode) == 0 { return fd; }
+    System.close(fd);
+    -1
+}
+pub fn unlock(fd: i32) {
+    if fd >= 0 { System.flock(fd,8); System.close(fd); }
+}
+
+// Start a job with caller-owned descriptors (e.g. the debugger's FIFO).
+pub fn launch(args: &Vec<&str>, dir: &str, input: i32, stdout: i32, stderr: i32) -> i32 {
+    launch_fds(args,dir,input,stdout,stderr,true)
+}
+
+// Start a job with caller-owned descriptors that stays in the caller's
+// session when Studio owns it, so a cancelled request also ends the job.
+pub fn job(args: &Vec<&str>, dir: &str, input: i32, stdout: i32, stderr: i32) -> i32 {
+    launch_fds(args,dir,input,stdout,stderr,str_len(env("BS_SESSION")) == 0)
+}

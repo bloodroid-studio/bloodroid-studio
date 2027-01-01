@@ -1,0 +1,28 @@
+// Shared by the verified build receipt and the device worker.
+pub fn checksum() -> Vec<&str> {
+    let mut args: Vec<&str> = Vec.new();
+    if !sys.mac() { args.push("/usr/bin/sha256sum"); return args; }
+    args.push("/usr/bin/shasum");
+    args.push("-a"); args.push("256");
+    args
+}
+
+fn digest(args: &Vec<&str>, data: &str) -> &str {
+    let result = sys.run(args, "", data, 30000, 8192);
+    if result.code != 0 || result.timed_out || result.truncated || str_len(result.out) < 64 { return ""; }
+    // GNU sha256sum prefixes escaped filenames with a backslash.
+    if result.out.starts_with("\\") { return sys.slice(result.out, 1, 65); }
+    sys.slice(result.out, 0, 64)
+}
+
+pub fn hash(data: &str) -> &str {
+    let args = checksum();
+    digest(&args, data)
+}
+
+pub fn content(path: &str) -> &str {
+    if !sys.is_file(path) || sys.is_link(path) { return ""; }
+    let mut args = checksum();
+    args.push(path);
+    digest(&args, "")
+}
